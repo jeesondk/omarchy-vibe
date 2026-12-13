@@ -1,0 +1,2 @@
+  "install.ai.cli.vibe": {"icon":"󰚩","label":"Mistral Vibe","disabled":"omarchy-cmd-present vibe","action":"omarchy-launch-floating-terminal-with-presentation '@BIN@ install'"},
+  "remove.ai.cli.vibe": {"icon":"󰚩","label":"Mistral Vibe","when":"omarchy-cmd-present vibe","action":"omarchy-launch-floating-terminal-with-presentation '@BIN@ remove'"},

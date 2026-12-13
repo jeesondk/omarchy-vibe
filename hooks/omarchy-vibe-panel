@@ -1,0 +1,7 @@
+#!/bin/bash
+
+# After `omarchy update`: when the update changed Omarchy's Agents panel, clone
+# it again and put Vibe's terminal button and Make icons back in.
+if [[ -x $HOME/.local/bin/omarchy-vibe ]]; then
+  "$HOME/.local/bin/omarchy-vibe" panel refresh || true
+fi

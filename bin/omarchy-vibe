@@ -1,0 +1,320 @@
+#!/bin/bash
+
+# Mistral Vibe on Omarchy: starts Vibe the way `omarchy agent` starts the
+# agents Omarchy knows by name (Claude Code, Codex, ...), until Omarchy knows
+# Vibe too.
+#
+#   omarchy-vibe [--inline] [--session <id>|--continue] [--prompt <text>] [--app-id=<id>]
+#   omarchy-vibe prompt [--inline] <prompt...>
+#   omarchy-vibe make <theme|plugin|app|game>
+#   omarchy-vibe instructions [--force]
+#   omarchy-vibe install | remove
+#   omarchy-vibe panel [on|off|refresh]
+#   omarchy-vibe --check
+
+set -uo pipefail
+
+usage() {
+  sed -n 's/^#   \(omarchy-vibe\)/\1/p' "$0" | sed 's/^/Usage: /;2,$s/^Usage: /       /' >&2
+  exit "${1:-1}"
+}
+
+# Vibe's installer puts it in ~/.local/bin, which the desktop session lists
+# after /usr/bin; make sure a launch from the menu or dock finds it.
+[[ :$PATH: == *":$HOME/.local/bin:"* ]] || PATH="$PATH:$HOME/.local/bin"
+
+self=$(readlink -f "$0")
+
+vibe_missing() { ! command -v vibe >/dev/null 2>&1; }
+
+# The shared rules, as `omarchy agent instructions` links them into every other
+# harness. Vibe reads its global rules from $VIBE_HOME/AGENTS.md and the shared
+# skills from ~/.agents/skills itself, so only the rules need a link.
+instructions() {
+  local force=false
+  [[ ${1:-} == "--force" ]] && force=true
+  local canonical="$HOME/.agents/AGENTS.md"
+  local target="${VIBE_HOME:-$HOME/.vibe}/AGENTS.md"
+  local header="<!-- Your instructions for every coding agent. Omarchy links this file into each agent harness (Claude Code, Codex, Pi, OpenCode, and the rest), so what you write here applies to all of them. -->"
+
+  mkdir -p "$(dirname "$canonical")"
+  blank() { [[ -z $(tr -d '[:space:]' 2>/dev/null <"$1") || $(<"$1") == "$header" ]]; }
+  [[ -f $canonical ]] || printf '%s\n' "$header" >"$canonical"
+
+  if [[ $target -ef $canonical ]]; then
+    echo "Vibe already reads ${canonical/#$HOME/\~}"
+    return 0
+  fi
+
+  if [[ -L $target || -f $target ]] && ! blank "$target" && ! cmp -s "$target" "$canonical"; then
+    # Rules only Vibe has. Omarchy would make them everyone's (when the shared
+    # file is still empty) or set them aside; neither is done without asking.
+    if [[ $force != "true" ]]; then
+      echo "${target/#$HOME/\~} has rules of its own, so it was left as it is." >&2
+      echo "Move them into ${canonical/#$HOME/\~} and run: omarchy-vibe instructions --force" >&2
+      return 3
+    fi
+    local backup="$target.bak"
+    [[ -e $backup || -L $backup ]] && backup="$target.$(date +%Y%m%d%H%M%S).bak"
+    mv "$target" "$backup"
+    echo "Kept Vibe's previous instructions as ${backup/#$HOME/\~}"
+  elif [[ -e $target && ! -f $target ]]; then
+    echo "Skipping ${target/#$HOME/\~}: not a file" >&2
+    return 1
+  fi
+
+  mkdir -p "$(dirname "$target")"
+  ln -sfn "$canonical" "$target"
+  echo "Linked ${target/#$HOME/\~}"
+}
+
+# Mistral's own install route (uv), which the Agents panel's Vibe section and
+# the mistral-plan plugin also expect. A Vibe from the AUR is removed with pacman.
+install_vibe() {
+  if ! vibe_missing; then
+    echo "Mistral Vibe is already installed: $(vibe --version 2>/dev/null)"
+    return 0
+  fi
+  command -v uv >/dev/null || omarchy-pkg-add uv || return 1
+  uv tool install mistral-vibe || return 1
+  instructions || true
+  echo
+  echo "Sign in by starting Vibe: omarchy-vibe"
+}
+
+remove_vibe() {
+  local bin owner
+  bin=$(command -v vibe 2>/dev/null) || { echo "Mistral Vibe is not installed"; return 0; }
+  if owner=$(pacman -Qqo "$bin" 2>/dev/null); then
+    omarchy-pkg-drop "$owner"
+  else
+    uv tool uninstall mistral-vibe
+  fi
+}
+
+# The Agents panel shows a terminal button and Make icons only for the agents
+# in its own list, and starts them through omarchy-agent, which doesn't know
+# Vibe. So `panel on` clones the built-in panel (`omarchy plugin clone
+# omarchy.agents`, the supported way to change one) and adds Vibe to that list,
+# started through this command. Vibe gets no star: Omarchy's default agent
+# can't be Vibe. The clone is a copy, so `panel refresh`, run by a post-update
+# hook, clones it again whenever an Omarchy update changes the built-in panel.
+# `panel off` goes back to the built-in one.
+panel_patch() {
+  python3 -I - "$1" "$2" "$self" "${OMARCHY_PATH:-/usr/share/omarchy}" <<'PY'
+import os, sys
+path, direction, launcher, omarchy = sys.argv[1:5]
+# Relative, as Quickshell's scanner only follows relative imports.
+shell_plugins = os.path.relpath(os.path.join(omarchy, "shell/plugins"), os.path.dirname(os.path.abspath(path)))
+# The clone loads from ~/.config/omarchy/plugins, where the panel's imports of
+# its neighbors in Omarchy's tree lead nowhere; they're pointed back there.
+# Optional: a clone of the user's own may have dealt with them already.
+optional = [
+    ('import "../panels/elsewhen/Model.js" as Reorder\nimport "../panels/tailscale" as Tailscale\n',
+     f'import "{shell_plugins}/panels/elsewhen/Model.js" as Reorder // omarchy-vibe\n'
+     f'import "{shell_plugins}/panels/tailscale" as Tailscale // omarchy-vibe\n'),
+]
+edits = [
+    ('    qwen: "qwen"\n  })',
+     '    qwen: "qwen",\n    vibe: "vibe" // omarchy-vibe\n  })'),
+    ('    if (!launches(line)) return\n',
+     '    if (!launches(line)) return\n'
+     '    // omarchy-vibe: Vibe is started by its own launcher, not omarchy-agent.\n'
+     '    if (harnessFor(line) === "vibe") {\n'
+     f'      Util.execArgv(kind ? ["{launcher}", "make", kind] : ["{launcher}"])\n'
+     '      root.close()\n'
+     '      return\n'
+     '    }\n'),
+    ('    if (opensInAgent(provider)) return "opencode"\n',
+     '    if (opensInAgent(provider)) return "opencode"\n'
+     '    if (harnessFor(provider) === "vibe") return "" // omarchy-vibe: not a default Omarchy knows\n'),
+]
+text = open(path).read()
+for original, patched in optional:
+    old, new = (original, patched) if direction == "on" else (patched, original)
+    if text.count(old) == 1:
+        text = text.replace(old, new)
+# Each edit adds to the original text, so the patched text tells whether it's in.
+for original, patched in edits:
+    if (patched in text) == (direction == "on"):
+        continue
+    old, new = (original, patched) if direction == "on" else (patched, original)
+    if text.count(old) != 1:
+        sys.exit("The Agents panel has changed since omarchy-vibe was written; it was left as it is.")
+    text = text.replace(old, new)
+open(path, "w").write(text)
+PY
+}
+
+panel() {
+  local id="${USER:-$(id -un)}.agents"
+  local dir="$HOME/.config/omarchy/plugins/$id"
+  local marker="$dir/.omarchy-vibe"
+  local source="${OMARCHY_PATH:-/usr/share/omarchy}/shell/plugins/agents"
+  local hash
+  hash=$(cd "$source" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+
+  case "${1:-on}" in
+  on)
+    if [[ -d $dir && ! -f $marker ]]; then
+      # A clone of the user's own: patched in place, never replaced.
+      panel_patch "$dir/Panel.qml" on || return 1
+      echo own >"$marker"
+      echo "Added Vibe to your own Agents panel clone, $id"
+      return
+    fi
+    if [[ ! -d $dir ]]; then
+      omarchy-plugin-clone omarchy.agents >/dev/null || return 1
+      echo "$hash" >"$marker"
+    fi
+    if ! panel_patch "$dir/Panel.qml" on; then
+      panel off >/dev/null
+      return 1
+    fi
+    echo "The Agents panel now starts Vibe (the panel is the clone $id)"
+    ;;
+  off)
+    [[ -f $marker ]] || { echo "The Agents panel has no Vibe changes"; return 0; }
+    if [[ $(<"$marker") == own ]]; then
+      panel_patch "$dir/Panel.qml" off || return 1
+      rm -f "$marker"
+      echo "Took Vibe out of your own Agents panel clone, $id"
+      return
+    fi
+    local before after backup
+    before=$(compgen -G "$HOME/.config/omarchy/plugins/.$id.bak.*" | sort)
+    omarchy-plugin-remove "$id" --yes >/dev/null || return 1
+    # The removal keeps a backup of the clone; this one held nothing but
+    # Omarchy's panel and these lines, so it goes. Older ones aren't ours.
+    after=$(compgen -G "$HOME/.config/omarchy/plugins/.$id.bak.*" | sort)
+    while IFS= read -r backup; do
+      [[ -n $backup ]] && rm -rf "$backup"
+    done < <(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after"))
+    echo "Back to Omarchy's own Agents panel"
+    ;;
+  refresh)
+    [[ -f $marker && $(<"$marker") != own && $(<"$marker") != "$hash" ]] || return 0
+    panel off >/dev/null && panel on
+    ;;
+  *) usage ;;
+  esac
+}
+
+case "${1:-}" in
+prompt)
+  shift
+  inline=()
+  [[ ${1:-} == "--inline" ]] && { inline=(--inline); shift; }
+  [[ -n $* ]] || usage
+  exec "$0" "${inline[@]}" --prompt "$*"
+  ;;
+make)
+  # Omarchy's own task prompts, read from omarchy-agent-make so they stay in
+  # step with it: it ends by handing the prompt to omarchy-agent, which a shim
+  # stands in for here.
+  [[ ${2:-} =~ ^(theme|plugin|app|game)$ ]] || usage
+  shim=$(mktemp -d)
+  trap 'rm -rf "$shim"' EXIT
+  cat >"$shim/omarchy-agent" <<'EOF'
+#!/bin/bash
+while (($#)); do [[ $1 == --prompt ]] && { printf '%s' "$2"; exit 0; }; shift; done
+exit 1
+EOF
+  chmod +x "$shim/omarchy-agent"
+  task=$(PATH="$shim:$PATH" omarchy-agent-make --agent vibe "$2") || {
+    echo "Could not read Omarchy's prompt for: $2" >&2
+    exit 1
+  }
+  rm -rf "$shim"
+  exec "$0" --prompt "$task"
+  ;;
+instructions)
+  shift
+  instructions "$@"
+  exit
+  ;;
+install)
+  install_vibe
+  exit
+  ;;
+panel)
+  shift
+  panel "$@"
+  exit
+  ;;
+remove)
+  remove_vibe
+  exit
+  ;;
+-h | --help | help)
+  usage 0
+  ;;
+esac
+
+inline=false
+check_only=false
+session=""
+continue_last=false
+prompt=""
+app_id="org.omarchy.vibe"
+launch_args=("$@")
+
+while (($#)); do
+  case "$1" in
+  --inline) inline=true; shift ;;
+  --check) check_only=true; shift ;;
+  --session) session=${2:?--session needs a value}; shift 2 ;;
+  --continue) continue_last=true; shift ;;
+  --prompt) prompt=${2:?--prompt needs a value}; shift 2 ;;
+  # Its own app id, as Omarchy's launchers give Codex and Claude Code theirs,
+  # so the dock keeps Vibe's windows under Vibe's launcher.
+  --app-id=*) app_id=${1#--app-id=}; shift ;;
+  *)
+    echo "Unexpected argument: $1" >&2
+    echo "To pass a prompt: omarchy-vibe prompt \"$*\"" >&2
+    exit 1
+    ;;
+  esac
+done
+
+if [[ -n $session && $continue_last == "true" ]]; then
+  echo "Use either --session or --continue, not both." >&2
+  exit 2
+fi
+
+if vibe_missing; then
+  if [[ $check_only == "true" ]]; then
+    exit 1
+  fi
+  # Installs first, then opens as asked: here, or in a floating terminal when
+  # started from the launcher or dock.
+  if [[ -t 0 ]]; then
+    install_vibe || exit 1
+  else
+    printf -v relaunch '%q ' "$0" "${launch_args[@]}"
+    exec omarchy-launch-floating-terminal-with-presentation "$0 install && ${relaunch% }"
+  fi
+fi
+
+[[ $check_only == "true" ]] && exit 0
+
+# Agents refuse to remember trust for $HOME, so launches from the launcher or
+# dock start in the work directory instead of re-asking on every session.
+[[ $PWD == "$HOME" && -d $HOME/Work ]] && cd "$HOME/Work"
+
+# Launched from the desktop it runs unattended, as Omarchy runs every agent, so
+# it starts in Vibe's spelling of "don't stop to ask".
+command=(vibe --auto-approve)
+if [[ -n $session ]]; then
+  command+=(--resume "$session")
+elif [[ $continue_last == "true" ]]; then
+  command+=(--continue)
+fi
+# After --, a prompt starting with a dash or naming a subcommand stays a prompt.
+[[ -n $prompt ]] && command+=(-- "$prompt")
+
+if [[ $inline == "true" ]]; then
+  exec "${command[@]}"
+else
+  exec omarchy-launch-tui --app-id="$app_id" "${command[@]}"
+fi
