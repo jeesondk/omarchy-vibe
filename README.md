@@ -96,6 +96,20 @@ A clone of your own you already had is patched in place instead, and
 - **Game Vibes Studio** streams only the agents it knows; `omarchy-vibe make
   game` opens Vibe with Omarchy's game prompt instead.
 
+## Goes well with
+
+[omarchy-mistral-plan](https://github.com/jeesondk/omarchy-mistral-plan), an
+Omarchy shell plugin that adds your Mistral plan, Vibe budget and API budget to
+the Vibe section of the Agents panel, which on its own shows only local usage.
+Install it with:
+
+```bash
+omarchy plugin add https://github.com/jeesondk/omarchy-mistral-plan.git --enable
+```
+
+The two work alone or together: the panel copy this installer makes keeps
+the plugin's figures.
+
 ## Files it writes
 
 - `~/.local/bin/omarchy-vibe`
